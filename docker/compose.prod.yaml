@@ -1,0 +1,25 @@
+# Produção: tudo que o container lê fica fora do repositório, que é gravável por agentes.
+# Copie para /etc/db-hydra/compose.yaml e suba com `docker compose -f /etc/db-hydra/compose.yaml up -d`.
+# - config ODBC em /etc/db-hydra (odbc.ini, odbcinst.ini), dono root;
+# - drivers em /opt/db-hydra/drivers;
+# - perfis com senha em /run/db-hydra/db-hydra.env, gerado pelo seu cofre de segredos (tmpfs, só root lê).
+# Sem build: a imagem db-hydra-mcp:local vem de `docker compose build` no repositório, só de commit revisado.
+services:
+  db-hydra-mcp:
+    image: db-hydra-mcp:local
+    container_name: db-hydra-mcp
+    init: true
+    restart: unless-stopped
+    environment:
+      MCP_ODBC_ENV_FILE: /run/secrets/mcp-odbc.env
+      ODBCINI: /run/odbc/odbc.ini
+      ODBCSYSINI: /run/odbc
+      ODBCINSTINI: odbcinst.ini
+      # Ajuste para a versão do Instant Client instalada em /opt/db-hydra/drivers/oracle.
+      LD_LIBRARY_PATH: /opt/odbc-drivers/oracle/instantclient_23_26
+      TNS_ADMIN: /opt/odbc-drivers/oracle/instantclient_23_26/network/admin
+    volumes:
+      - /run/db-hydra/db-hydra.env:/run/secrets/mcp-odbc.env:ro
+      - /etc/db-hydra/odbc.ini:/run/odbc/odbc.ini:ro
+      - /etc/db-hydra/odbcinst.ini:/run/odbc/odbcinst.ini:ro
+      - /opt/db-hydra/drivers:/opt/odbc-drivers:ro

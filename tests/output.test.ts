@@ -3,10 +3,10 @@ import test from "node:test";
 
 import { formatRows, sanitizeErrorMessage } from "../src/output.ts";
 
-const rows = [{ ID: 374510n, NOME: "LARYSSA   ", OBS: "a\tb\nc" }];
+const rows = [{ ID: 12345n, NOME: "FULANO   ", OBS: "a\tb\nc" }];
 
 test("json serializa BigInt e remove padding de CHAR", () => {
-  assert.deepEqual(JSON.parse(formatRows(rows, "json")), [{ ID: 374510, NOME: "LARYSSA", OBS: "a\tb\nc" }]);
+  assert.deepEqual(JSON.parse(formatRows(rows, "json")), [{ ID: 12345, NOME: "FULANO", OBS: "a\tb\nc" }]);
 });
 
 test("BigInt fora do intervalo seguro vira string", () => {
@@ -14,7 +14,7 @@ test("BigInt fora do intervalo seguro vira string", () => {
 });
 
 test("tsv compacto com cabeçalho e sem quebras dentro da célula", () => {
-  assert.equal(formatRows(rows, "tsv"), "ID\tNOME\tOBS\n374510\tLARYSSA\ta b c");
+  assert.equal(formatRows(rows, "tsv"), "ID\tNOME\tOBS\n12345\tFULANO\ta b c");
   assert.equal(formatRows([], "tsv"), "No results found.");
 });
 

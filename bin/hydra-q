@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""hydra-q: chama o MCP DB Hydra por stdio, fora do contexto do modelo.
+
+Ideia do "Code Mode": o agente escreve script que encadeia consultas e filtra
+localmente; só o resumo final volta ao contexto. As credenciais continuam no
+container do Hydra; este CLI nunca as vê. Só usa a stdlib do Python 3.
+
+Uso:
+  hydra-q tools                         lista ferramentas e schemas
+  hydra-q profiles                      lista perfis
+  hydra-q q PERFIL "SELECT ..."         linhas em JSONL no stdout
+  hydra-q q PERFIL "SELECT ..." --max 20   corta a saída (padrão 50 linhas)
+  hydra-q q PERFIL "SELECT ..." --raw      sem corte, resposta crua
+  HYDRA_Q_TIMEOUT=300 hydra-q ...      timeout por chamada (padrão 120s)
+  HYDRA_MCP_CMD="..." hydra-q ...      comando que sobe o MCP por stdio
+                                       (padrão: docker exec no container db-hydra-mcp)
+  Limites: maxRows por perfil (corte silencioso no servidor; hydra-q avisa),
+  erro de SQL genérico (sem ORA-), consulta lenta estoura o timeout.
+  hydra-q call TOOL '{"arg": 1}'        chama qualquer ferramenta
+
+Em Python: subprocess.run(["hydra-q","q",perfil,sql,"--raw"]) e filtre o
+  JSONL, ou carregue este arquivo e use query() (veja abaixo).
+"""
+import json
+import os
+import queue
+import threading
+import subprocess
+import sys
+
+CMD = os.environ.get(
+    "HYDRA_MCP_CMD",
+    "docker exec -i db-hydra-mcp node /app/dist/db-hydra-mcp.js",
+).split()
+TIMEOUT = float(os.environ.get("HYDRA_Q_TIMEOUT", "120"))
+
+
+class Mcp:
+    def __init__(self):
+        self.p = subprocess.Popen(CMD, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        self.n = 0
+        self.q = queue.Queue()
+        threading.Thread(target=self._reader, daemon=True).start()
+        self._rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                                 "clientInfo": {"name": "hydra-q", "version": "0.1"}})
+        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def _reader(self):
+        for line in self.p.stdout:
+            self.q.put(line)
+        self.q.put(None)
+
+    def _send(self, msg):
+        self.p.stdin.write(json.dumps(msg) + "\n")
+        self.p.stdin.flush()
+
+    def _rpc(self, method, params):
+        self.n += 1
+        self._send({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params})
+        while True:
+            try:
+                line = self.q.get(timeout=TIMEOUT)
+            except queue.Empty:
+                self.p.kill()
+                raise RuntimeError(f"timeout de {TIMEOUT:.0f}s (HYDRA_Q_TIMEOUT)")
+            if line is None:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("id") == self.n:
+                if "error" in msg:
+                    raise RuntimeError(msg["error"].get("message", msg["error"]))
+                return msg["result"]
+        raise RuntimeError("MCP encerrou sem resposta")
+
+    def tools(self):
+        return self._rpc("tools/list", {})["tools"]
+
+    def call(self, name, args):
+        res = self._rpc("tools/call", {"name": name, "arguments": args})
+        text = "\n".join(c.get("text", "") for c in res.get("content", []) if c.get("type") == "text")
+        if res.get("isError"):
+            raise RuntimeError(text)
+        return text
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+            self.p.wait(timeout=5)
+        except Exception:
+            self.p.kill()
+
+
+def _sql_arg(m):
+    """Descobre o nome dos argumentos de query_database_jsonl pelo schema."""
+    for t in m.tools():
+        if t["name"] == "query_database_jsonl":
+            props = t.get("inputSchema", {}).get("properties", {})
+            prof = next((k for k in props if "prof" in k.lower()), "profile")
+            sql = next((k for k in props if k.lower() in ("sql", "query", "statement")), "sql")
+            return prof, sql
+    raise RuntimeError("query_database_jsonl não existe no MCP")
+
+
+class Truncado(list):
+    """Lista de linhas com .truncado=True quando bateu no maxRows do perfil."""
+    truncado = False
+    max_rows = None
+
+
+def query(profile, sql, strict=False):
+    """Retorna lista de dicts. Para uso em scripts Python.
+
+    O servidor corta em silêncio no maxRows do perfil (describe_profile).
+    Se o resultado bater no teto, rows.truncado vira True e sai aviso no stderr;
+    com strict=True levanta erro. Agregue no SQL (GROUP BY/COUNT) nesses casos.
+    """
+    m = Mcp()
+    try:
+        kp, ks = _sql_arg(m)
+        text = m.call("query_database_jsonl", {kp: profile, ks: sql})
+        try:
+            mx = json.loads(m.call("describe_profile", {"profile": profile})).get("maxRows")
+        except Exception:
+            mx = None
+    finally:
+        m.close()
+    rows = Truncado()
+    rows.max_rows = mx
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                pass
+    if mx and len(rows) >= mx:
+        rows.truncado = True
+        msg = f"resultado truncado no maxRows={mx} do perfil {profile}; agregue no SQL"
+        if strict:
+            raise RuntimeError(msg)
+        print(f"# AVISO: {msg}", file=sys.stderr)
+    return rows
+
+
+def main(a):
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    cmd = a[0]
+    if cmd == "q":
+        if len(a) < 3:
+            print("uso: hydra-q q PERFIL SQL [--max N|--raw]", file=sys.stderr)
+            return 2
+        raw = "--raw" in a
+        mx = int(a[a.index("--max") + 1]) if "--max" in a else 50
+        rows = query(a[1], a[2])
+        out = rows if raw else rows[:mx]
+        for r in out:
+            print(json.dumps(r, ensure_ascii=False, default=str))
+        if not raw and len(rows) > mx:
+            print(f"# {len(rows)} linhas; mostradas {mx}. Use --max ou --raw.", file=sys.stderr)
+        return 0
+    m = Mcp()
+    try:
+        if cmd == "tools":
+            for t in m.tools():
+                props = list(t.get("inputSchema", {}).get("properties", {}))
+                print(f"{t['name']}({', '.join(props)})")
+        elif cmd == "profiles":
+            print(m.call("list_profiles", {}))
+        elif cmd == "call":
+            print(m.call(a[1], json.loads(a[2]) if len(a) > 2 else {}))
+        else:
+            print(f"comando desconhecido: {cmd}", file=sys.stderr)
+            return 2
+    finally:
+        m.close()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except RuntimeError as e:
+        print(f"ERRO: {e}", file=sys.stderr)
+        sys.exit(1)
