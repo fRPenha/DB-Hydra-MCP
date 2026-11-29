@@ -172,12 +172,12 @@ SSLmode=prefer
 MariaDB ou MySQL:
 
 ```ini
-[kace]
+[mariadb_helpdesk]
 Driver=MariaDB Unicode
-Description=KACE MariaDB
-SERVER=kacesma.exemplo.com.br
+Description=Helpdesk MariaDB
+SERVER=mariadb.exemplo.com.br
 PORT=3306
-DATABASE=ORG1
+DATABASE=helpdesk
 ```
 
 Oracle (exige um passo extra — veja 2.3):
@@ -279,7 +279,7 @@ Exemplo de chamada:
 Exemplos de pedidos que um agente pode executar:
 
 - `Liste os perfis disponíveis e descreva o profile oracle_erp_hml.`
-- `No profile kace, descubra em qual tabela está o chamado 341655 e resuma status, responsável e histórico.`
+- `No profile mariadb_helpdesk, descubra em qual tabela estão os tickets e resuma status, responsável e histórico do ticket 1234.`
 - `No profile postgres_portal_hml, encontre a chave X e depois consulte o profile oracle_erp_hml para correlacionar o documento.`
 
 Playbook para colar em outro agente:
@@ -297,6 +297,43 @@ Regras:
 - faça correlações entre bancos em etapas, um profile por vez;
 - responda com resumo objetivo dos dados encontrados e destaque limitações quando a estrutura não for suficiente.
 ```
+
+### 4.1 Uso por CLI (Code Mode): `bin/hydra-q`
+
+Cada chamada de tool MCP devolve o resultado inteiro para o contexto do modelo. Em análises que encadeiam várias consultas ou trazem muitas linhas, isso gasta tokens à toa. O `bin/hydra-q` resolve isso: ele fala com o mesmo servidor por `stdio`, e o agente escreve um script que consulta, filtra e agrega localmente. Só o resumo final volta ao contexto.
+
+- Usa só a biblioteca padrão do Python 3.
+- Não lê credenciais: elas continuam no container ou no `.env` do servidor.
+- A política read-only, o `maxRows` e a auditoria são os mesmos das tools MCP, porque o CLI chama as mesmas tools.
+
+```sh
+bin/hydra-q tools                                   # lista ferramentas e argumentos
+bin/hydra-q profiles                                # lista perfis
+bin/hydra-q q postgres_portal_hml "select id, status from pedidos"   # JSONL, 50 linhas por padrão
+bin/hydra-q q postgres_portal_hml "select ..." --max 200             # outro corte
+bin/hydra-q q postgres_portal_hml "select ..." --raw                 # sem corte
+bin/hydra-q call describe_table '{"profile": "oracle_erp_hml", "table": "PEDIDOS"}'
+```
+
+Variáveis de ambiente:
+
+| Variável | Padrão | Uso |
+|---|---|---|
+| `HYDRA_MCP_CMD` | `docker exec -i db-hydra-mcp node /app/dist/db-hydra-mcp.js` | Comando que sobe o servidor por `stdio`. Sem Docker: `node dist/db-hydra-mcp.js`. |
+| `HYDRA_Q_TIMEOUT` | `120` | Segundos de espera por chamada. |
+
+Exemplo de script (o agente roda e lê só o `print` final):
+
+```sh
+bin/hydra-q q postgres_portal_hml "select status, count(*) as total from pedidos group by status" --raw \
+  | python3 -c 'import sys, json; rows = [json.loads(l) for l in sys.stdin]; print(sorted(rows, key=lambda r: -r["total"])[:5])'
+```
+
+Limites:
+
+- O servidor corta o resultado no `maxRows` do perfil sem avisar. O `hydra-q` compara com `describe_profile` e escreve `# AVISO: resultado truncado` no stderr. Nesse caso, agregue no SQL (`GROUP BY`, `COUNT`).
+- O erro de SQL chega genérico, sanitizado pelo servidor.
+- Consulta lenta estoura o `HYDRA_Q_TIMEOUT` e o CLI sai com código 1.
 
 ### 5. Tratamento de erros
 
@@ -367,7 +404,9 @@ docker exec db-hydra-mcp isql -v <nome_da_dsn> <usuario> <senha>
 - `src/config.ts`: perfis e resolução de configuração
 - `src/security.ts`: política read-only e auditoria
 - `src/env.ts`: carregamento de ambiente com suporte a arquivo externo
+- `bin/hydra-q`: CLI por `stdio` para scripts (Code Mode)
 - `compose.yaml`: execução containerizada local
+- `docker/compose.prod.yaml`: produção com config, drivers e segredos fora do repositório
 - `Dockerfile`: imagem base do runtime
 
 ## Observações
